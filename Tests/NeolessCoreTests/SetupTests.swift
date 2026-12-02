@@ -34,6 +34,15 @@ import Testing
         #expect(SetupChecklist.blocksDictation(f))
     }
 
+    /// The Neo recognises: the missing on-device model is still listed, but nothing waits for it.
+    @Test func missingSpeechModelDoesNotBlockWhileTheNeoRecognizes() {
+        var f = facts(speechModel: false)
+        f.neoRecognizes = true
+        #expect(!SetupChecklist.blocksDictation(f))
+        #expect(SetupChecklist.remaining(f) == 0)
+        #expect(SetupChecklist.rows(f).contains { $0.step == .speechModel && !$0.done && !$0.counts })
+    }
+
     @Test func missingSpeechModelBlocksAndCounts() {
         let f = facts(speechModel: false)
         #expect(missing(f) == [.speechModel])

@@ -27,6 +27,9 @@ final class HubConnection: ObservableObject {
 
     /// How often the Neo is asked how it is, and how soon again while it cannot be reached.
     static let checkInterval: TimeInterval = 5 * 60
+    /// A check still out after this is given up and asked again: one sent as the Mac went to sleep may never
+    /// answer, and while it is out no other check goes (2026-11-07: the Air sent nothing for 13 hours).
+    static let checkStuckAfter: TimeInterval = 30
     static let retryInterval: TimeInterval = 60
 
     @Published private(set) var pairing: HubPairing?
@@ -68,6 +71,9 @@ final class HubConnection: ObservableObject {
     private let live: Bool
     private(set) var client: HubClient?
     private var checking: Task<Void, Never>?
+    /// When `checking` was sent, and which one it is (a check given up may still answer later: it changes nothing).
+    private var checkSent: Date?
+    private var checkID = UUID()
     private var lastCheck: Date?
     private var timer: Timer?
     private var bag = Set<AnyCancellable>()
@@ -115,7 +121,7 @@ final class HubConnection: ObservableObject {
         observers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             // The network takes a moment to come back.
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-                MainActor.assumeIsolated { self?.check() }
+                MainActor.assumeIsolated { self?.check(fresh: true) }
             }
         })
         check()
@@ -160,6 +166,10 @@ final class HubConnection: ObservableObject {
     /// up doing itself; otherwise it does them all.
     var covers: Bool { status.covers }
 
+    /// The Neo does the recognising: it does the work (`covers`) with one of its own models, not 本机识别. This
+    /// Mac's on-device model is then only the fallback, and a dictation starts without it.
+    var recognizesForThisMac: Bool { covers && !recognizesHere }
+
     /// What the Neo in use does with 识别模型, as far as it has said: only one that names a large and a small
     /// model is asked for either, and only then can the choice be made in Settings (`NeoModelRow`).
     var modelSupport: NeoModelSupport {
@@ -189,13 +199,23 @@ final class HubConnection: ObservableObject {
     var recognizesHere: Bool { !settings.asrModel.usesNeoRecognition }
 
     /// Asks the Neo how it is (`GET /v1/health`), unless a check is already on its way.
-    func check() {
-        guard live, isActive, let client, checking == nil else { return }
+    /// `fresh`: a check still out is dropped first (after the Mac wakes: it was sent before it slept).
+    func check(fresh: Bool = false) {
+        guard live, isActive, let client else { return }
+        if let checking {
+            let stuck = Date().timeIntervalSince(checkSent ?? .distantPast) > Self.checkStuckAfter
+            guard fresh || stuck else { return }
+            checking.cancel()
+            self.checking = nil
+        }
         lastCheck = Date()
+        checkSent = Date()
+        let id = UUID()
+        checkID = id
         checking = Task { [weak self] in
             let result: Result<HubHealth, Error>
             do { result = .success(try await client.health()) } catch { result = .failure(error) }
-            guard let self else { return }
+            guard let self, self.checkID == id else { return }
             self.checking = nil
             guard self.client === client else { return }
             switch result {

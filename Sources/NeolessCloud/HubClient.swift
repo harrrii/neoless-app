@@ -1,4 +1,5 @@
 import Foundation
+import os
 import NeolessCore
 
 /// Why a hub request failed. Whatever the case, a device that was dictating uses its own result instead
@@ -122,6 +123,11 @@ public struct HubTimeouts: Equatable, Sendable {
     }
 
     public static let standard = HubTimeouts()
+
+    /// No sign of the hub on a request's own connection after this long: time to look for it over a new one
+    /// (`HubClient`, "A dead connection"). A third of `connect`, a second at most: the hub answers a ping in a
+    /// fraction of that, and the look still has time to come back before the request is given up.
+    public var stall: TimeInterval { min(1, connect / 3) }
 
     /// The standard `cap`. Through the tunnel no single answer can take longer than Cloudflare waits
     /// (`HubClient.cloudflareWait`, 100 s); a longer job is asked about again (`HubClient` explains).
@@ -263,6 +269,16 @@ public struct HubTimeouts: Equatable, Sendable {
 /// hub goes on working. The slow calls are then sent again, the same request with the same `clientRecordingID`,
 /// within what is left of their budget: the hub answers that one with the job's result once it is done.
 ///
+/// A dead connection. URLSession keeps the connection to the hub (HTTP/3 over QUIC through Cloudflare) and sends
+/// the next request on it, also when the network has dropped it while it sat idle: a phone's hotspot forgets a
+/// quiet UDP flow within a minute (2026-12-02: a ping on a connection idle for 69 s got no answer, was given up
+/// after `connect`, and so were the next two, each on the same connection; a 93 s dictation went without the Neo).
+/// Nothing says so: the bytes are taken, no answer comes. So when a request shows no sign of the hub for
+/// `timeouts.stall` (1 s), a `GET /v1/ping` goes out on a new session, which has to connect anew. If that one comes
+/// back first, the old connection is dead: requests go out on the new session from then on (`HubSessions`), this
+/// one too when the hub may get it twice (`Call.afresh`). A hub that really is out of reach answers neither, and
+/// the request fails after `connect` as before, no later.
+///
 /// 双重锁. With `access` (the pairing's Cloudflare Access service token) every request carries
 /// `CF-Access-Client-Id` and `CF-Access-Client-Secret`, `GET /v1/ping` and the probe alongside the slow calls
 /// included, so Cloudflare lets it through to the Neo. No request follows a redirect: the hub never sends one, and
@@ -273,7 +289,10 @@ public final class HubClient: Sendable {
     private let token: String
     /// The Cloudflare Access service token every request carries, or nil.
     private let access: HubAccess?
-    public let session: URLSession
+    /// Where the requests go out; replaced when its connection to the hub turns out dead.
+    private let sessions: HubSessions
+    /// The session the next request goes out on.
+    public var session: URLSession { sessions.current }
     private let given: HubTimeouts
     /// The hub's own 整理超时 floor, once `GET /v1/health` said it (`HubHealth.polishTimeout`).
     private let hubFloor = PolishFloor()
@@ -283,7 +302,17 @@ public final class HubClient: Sendable {
         self.server = server
         self.token = token
         self.access = access
-        self.session = session
+        // The app's own session is one that can be left for a new one; a session handed in (tests) stays.
+        sessions = session === HubClient.sharedSession ? .shared : HubSessions(session)
+        given = timeouts
+    }
+
+    /// A client whose session can be replaced by `sessions`' rule (tests).
+    init(server: URL, token: String, access: HubAccess? = nil, sessions: HubSessions, timeouts: HubTimeouts = .standard) {
+        self.server = server
+        self.token = token
+        self.access = access
+        self.sessions = sessions
         given = timeouts
     }
 
@@ -321,8 +350,17 @@ public final class HubClient: Sendable {
     // MARK: Endpoints
 
     /// `GET /v1/ping` (no token): is the hub there at all?
+    ///
+    /// A connection the network dropped while it sat idle can also fail at once instead of taking the request
+    /// silently (a reset): the ping is then sent once more, on the new connection URLSession opens for it. This
+    /// ping decides whether a whole dictation goes to the Neo, so one lost connection must not answer it.
     public func ping() async throws -> HubOK {
-        try await send(Call(method: "GET", path: HubPath.ping, authorized: false, budget: timeouts.ping, repeatable: false))
+        let call = Call(method: "GET", path: HubPath.ping, authorized: false, budget: timeouts.ping, repeatable: false)
+        do {
+            return try await send(call)
+        } catch HubError.connectionLost {
+            return try await send(call)
+        }
     }
 
     /// `GET /v1/health`. Its `polishTimeout` sizes this client's later budgets.
@@ -336,14 +374,16 @@ public final class HubClient: Sendable {
 
     /// `POST /v1/warm`: a press became a dictation, and the Neo gets the speech model it will ask for (`model`; nil
     /// is `auto`) ready while the user is still speaking. The hub answers at once, whatever its worker does. Fire and
-    /// forget: nothing waits for it or depends on it, so it is never sent again and gets only the ping's short
-    /// budget. False: the hub is from before the route (its 404), and a device may stop asking for a while; any
-    /// other failure throws as any call does.
+    /// forget: nothing waits for it or depends on it, so it is never sent again after a drop and gets only the
+    /// ping's short budget; left unanswered by a dead connection it goes out once more on the new one (the model
+    /// is asked to get ready, twice does no harm). False: the hub is from before the route (its 404), and a device
+    /// may stop asking for a while; any other failure throws as any call does.
     @discardableResult
     public func warm(model: HubASRModel?) async throws -> Bool {
         do {
-            let _: HubOK = try await send(json("POST", HubPath.warm, WarmRequest(asrModel: model), budget: timeouts.ping,
-                                               repeatable: false))
+            var call = json("POST", HubPath.warm, WarmRequest(asrModel: model), budget: timeouts.ping, repeatable: false)
+            call.afresh = true
+            let _: HubOK = try await send(call)
             return true
         } catch HubError.server(404, _) {
             return false
@@ -531,6 +571,11 @@ public final class HubClient: Sendable {
         var repeatable: Bool
         /// The hub takes its time before answering (recognition, polish): reachability is checked alongside.
         var slow = false
+        /// Sent again on a new connection when the one it went out on turned out dead (no sign of the hub on it,
+        /// while a ping over a new one came back). nil: when the hub may get it twice anyway, or it only reads.
+        var afresh: Bool? = nil
+
+        var goesAfresh: Bool { afresh ?? (repeatable || method == "GET") }
     }
 
     private func quick(_ method: String, _ path: String, query: [(String, String)] = []) -> Call {
@@ -593,17 +638,32 @@ public final class HubClient: Sendable {
         let started = Date()
         var budget = call.budget
         var resentAfterDrop = false
+        var movedOn = false
         var tries = 0
         while true {
             tries += 1
             let left = budget - Date().timeIntervalSince(started)
             let connect = min(timeouts.connect, left)
-            let probe = call.slow ? urlRequest(Call(method: "GET", path: HubPath.ping, authorized: false, budget: connect,
-                                                    repeatable: false), timeout: connect + 1) : nil
+            let ping = urlRequest(Call(method: "GET", path: HubPath.ping, authorized: false, budget: connect,
+                                       repeatable: false), timeout: connect + 1)
+            let probe = call.slow ? ping : nil
+            let session = sessions.current
+            // Once per call: the new session's own connection is new, and what it says about the hub stands.
+            let scout = movedOn ? nil : sessions.make.map { Scout(ping: ping, after: timeouts.stall, make: $0) }
             let data: Data, response: HTTPURLResponse
             do {
                 (data, response) = try await Self.exchange(urlRequest(call, timeout: left + 5), probe: probe, session: session,
-                                                           connect: connect, budget: left)
+                                                           connect: connect, budget: left, scout: scout)
+            } catch let stale as StaleConnection {
+                // The hub answers over a new connection and gave no sign on this one: it is dead. Every request
+                // goes out on the new session from here on. This one too, when the hub may get it twice; one it
+                // must not get twice fails as it would have (what sent it tries again later).
+                movedOn = true
+                sessions.adopt(stale.fresh, inPlaceOf: session)
+                guard call.goesAfresh else { throw HubError.unreachable }
+                budget = max(budget, Date().timeIntervalSince(started) + timeouts.resend(bytes: call.body?.count ?? 0))
+                tries -= 1
+                continue
             } catch HubError.connectionLost where call.repeatable && !resentAfterDrop {
                 resentAfterDrop = true
                 // The hub finishes what the first try started and answers the second with it, which still has to
@@ -634,9 +694,16 @@ public final class HubClient: Sendable {
     /// answer, and Cloudflare Access turning it away (`HubAccessRefusal`) ends the request as `.accessDenied` at
     /// once: it carries the same credentials, so the request itself gets no further (its own answer to a large
     /// upload may come late, or as a dropped connection).
+    ///
+    /// `scout`: when there is no sign of the hub after `scout.after`, its ping goes out on a new session; should
+    /// that come back while there still is none, the connection the request went out on is dead, and the request
+    /// ends as `StaleConnection` with the session that works.
     private static func exchange(_ request: URLRequest, probe: URLRequest?, session: URLSession, connect: TimeInterval,
-                                 budget: TimeInterval) async throws -> (Data, HTTPURLResponse) {
+                                 budget: TimeInterval, scout: Scout? = nil) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
+        let look = ScoutRun()
+        // Unless its session was taken over, the look ends with the request.
+        defer { look.end() }
         // With a ping, only the ping (or the answer) counts: a handshake with Cloudflare says nothing about
         // whether the hub behind it is answering.
         let watch = ConnectionWatch(handshakeCounts: probe == nil)
@@ -668,6 +735,10 @@ public final class HubClient: Sendable {
                         if watch.isRefused { throw HubError.accessDenied }
                         let elapsed = Date().timeIntervalSince(started)
                         let reached = watch.connected
+                        if !reached, let scout {
+                            if elapsed >= scout.after { look.start(scout) }
+                            if let fresh = look.take() { throw StaleConnection(fresh: fresh) }
+                        }
                         if !reached && elapsed >= connect { throw HubError.unreachable }
                         if elapsed >= budget { throw reached ? HubError.timeout : HubError.unreachable }
                     }
@@ -681,6 +752,7 @@ public final class HubClient: Sendable {
             if Task.isCancelled { throw CancellationError() }
             // The ping alongside met Cloudflare Access: whatever ended the request, that is why.
             if watch.isRefused { throw HubError.accessDenied }
+            if error is StaleConnection { throw error }
             throw map(error, reached: watch.connected)
         }
     }
@@ -725,6 +797,110 @@ extension HubClient: CustomReflectable {
     /// Never the token or the Access secret in a debugger's dump.
     public var customMirror: Mirror {
         Mirror(self, children: ["server": server.absoluteString, "hasAccess": hasAccess], displayStyle: .class)
+    }
+}
+
+/// The URLSession hub requests go out on, and a new one in its place once its connection to the hub turned out
+/// dead (`HubClient`, "A dead connection"): URLSession has no way to drop one connection, only a session has its
+/// own. The app's clients share one (`shared`), so what one request found out serves every later one.
+public final class HubSessions: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: URLSession
+    /// Makes the session a dead connection is left for; nil: the session is never replaced.
+    let make: (@Sendable () -> URLSession)?
+
+    public init(_ session: URLSession, make: (@Sendable () -> URLSession)? = nil) {
+        self.session = session
+        self.make = make
+    }
+
+    /// The session the next request goes out on.
+    public var current: URLSession { lock.withLock { session } }
+
+    /// `fresh` reached the hub over a new connection while a request on `old` got no sign of it: requests go out
+    /// on `fresh` from here on. When another request found that out first, its session stays and `fresh` is let go.
+    func adopt(_ fresh: URLSession, inPlaceOf old: URLSession) {
+        let dropped: URLSession = lock.withLock {
+            guard session === old else { return fresh }
+            session = fresh
+            return old
+        }
+        // One line in the system log (no content): how often this network drops idle connections.
+        if dropped === old { Self.log.notice("hub connection gave no sign, a new one answered: moved to a new session") }
+        // `HubClient.sharedSession` stays as it is: it is a default argument anyone may still hold.
+        guard dropped !== HubClient.sharedSession else { return }
+        // Not at once: a request that read `current` a moment ago may be about to start its task on it, and a task
+        // on an invalidated session is a crash. Once the longest request is over, nothing can be.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.letGoAfter) {
+            dropped.finishTasksAndInvalidate()
+        }
+    }
+
+    static let letGoAfter: TimeInterval = HubTimeouts.longest + 60
+    static let log = Logger(subsystem: "app.neoless", category: "hub")
+
+    /// The app's own: starts as `HubClient.sharedSession`.
+    public static let shared = HubSessions(HubClient.sharedSession, make: { HubClient.makeSession() })
+}
+
+/// A second look at the hub over a connection of its own, for a request that got no sign of it.
+struct Scout: Sendable {
+    /// `GET /v1/ping`, with the headers the request's own probe carries (双重锁).
+    let ping: URLRequest
+    /// No sign of the hub after this long: time to look.
+    let after: TimeInterval
+    /// The session the look goes out on, new, so its connection is.
+    let make: @Sendable () -> URLSession
+}
+
+/// Inside `HubClient` only: the hub gave no sign on the connection the request went out on, and answered a ping
+/// over a new one, `fresh`'s.
+struct StaleConnection: Error {
+    let fresh: URLSession
+}
+
+/// One `Scout`'s look: started at most once, and its session handed on only after the hub's own 200 came over it.
+final class ScoutRun: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var answered = false
+    private var taken = false
+
+    func start(_ scout: Scout) {
+        lock.lock()
+        guard session == nil else { lock.unlock(); return }
+        let fresh = scout.make()
+        let task = fresh.dataTask(with: scout.ping) { [weak self] data, response, _ in
+            // Only the hub's own 200, as for the probe: Access turning the ping away says nothing new.
+            guard let self, let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  !HubAccessRefusal.matches(http, data: data ?? Data()) else { return }
+            self.lock.withLock { self.answered = true }
+        }
+        task.delegate = RefuseRedirects.shared
+        session = fresh
+        self.task = task
+        lock.unlock()
+        task.resume()
+    }
+
+    /// The session the hub answered over, once; it is the caller's from then on.
+    func take() -> URLSession? {
+        lock.withLock {
+            guard answered, !taken, let session else { return nil }
+            taken = true
+            return session
+        }
+    }
+
+    /// The request is over: a session nobody took is let go.
+    func end() {
+        let (session, task): (URLSession?, URLSessionDataTask?) = lock.withLock {
+            defer { self.session = nil; self.task = nil }
+            return taken ? (nil, nil) : (self.session, self.task)
+        }
+        task?.cancel()
+        session?.invalidateAndCancel()
     }
 }
 

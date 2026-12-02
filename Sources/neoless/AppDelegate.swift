@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return self.history.records.first { $0.id == id }?.hubID
         }
         monitor.hubFact = { [weak self] in self?.hub.status.serviceFact ?? .off }
+        monitor.neoRecognizes = { [weak self] in self?.hub.recognizesForThisMac ?? false }
         hub.objectWillChange.sink { [weak self] _ in
             // @Published fires before the value changes.
             DispatchQueue.main.async { self?.monitor.refresh() }

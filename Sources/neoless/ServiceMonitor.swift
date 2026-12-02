@@ -16,6 +16,8 @@ final class ServiceMonitor {
     var onAccessibilityGranted: (() -> Void)?
     /// 用 Neo 处理, as `HubConnection` knows it (soft: this Mac does the work while the Neo is out of reach).
     var hubFact: () -> ServiceFacts.Hub = { .off }
+    /// The Neo recognises the recordings (`HubConnection.recognizesForThisMac`).
+    var neoRecognizes: () -> Bool = { false }
 
     private let settings: AppSettings
     private let account: ChatGPTAccount
@@ -71,7 +73,7 @@ final class ServiceMonitor {
         let next = ServiceHealth.evaluate(ServiceFacts(
             accessibility: accessibility, microphone: Permissions.microphone == .authorized, speech: speech,
             hotkeyEnabled: settings.hotkeyEnabled, hotkeyRunning: hotkey.isRunning, speechModel: speechModel,
-            polishes: settings.mode.polishes, chatGPT: chatGPT, hub: hubFact()))
+            polishes: settings.mode.polishes, chatGPT: chatGPT, hub: hubFact(), neoRecognizes: neoRecognizes()))
         guard next != health else { return }
         health = next
         onChange?(next)

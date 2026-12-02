@@ -72,7 +72,8 @@ public final class HubService {
         let configFile = WatchedFile(store: folder.store, name: HubDataFolder.File.settings, fallback: HubConfig())
         self.configFile = configFile
         limiter = RateLimiter(limit: rateLimit, window: 60)
-        self.polisher = polisher ?? ChatGPTPolisher(store: folder.store, config: { configFile.value })
+        self.polisher = polisher ?? ClaudeFirstPolisher(
+            fallback: ChatGPTPolisher(store: folder.store, config: { configFile.value }), store: folder.store)
         // The observations answered before this start: one of them sent again is still not counted twice.
         let before = folder.store.read(Observed.self, from: Self.observedFile)?.seen ?? []
         for seen in before.suffix(Self.recentLimit) {

@@ -127,6 +127,8 @@ final class DictationController: ObservableObject {
     private var take: Take?
     private var recorder: AudioRecorder?
     private var speech: SpeechSession?
+    /// Why this take has no recognizer of this Mac's (its on-device model is missing) and relies on the Neo.
+    private var speechUnavailable: String?
     private var work: Task<Void, Never>?
     /// The recording's tail (`CaptureTiming.tail`); cancelled to end it early.
     private var tail: Task<Void, Never>?
@@ -631,6 +633,7 @@ final class DictationController: ObservableObject {
         self.take = take
         let id = session
         let speech = self.speech
+        let speechUnavailable = speech == nil ? self.speechUnavailable : nil
         // No more pieces while the tail is recorded: what is left after the last cut goes as the last piece.
         let stream = streaming.removeValue(forKey: id)
         stream?.ticker?.cancel()
@@ -735,6 +738,11 @@ final class DictationController: ObservableObject {
             }
             // Not finished as pieces (the Neo out of reach, or this Mac does the work): the Neo forgets them.
             if let stream { Task { await stream.sender.cancel() } }
+            // The Neo did not deliver and this Mac has no recognizer: say what is missing, not "说一次".
+            if let speechUnavailable {
+                self.finished(id, .failed("Neo 没有识别成，这台 Mac 也识别不了：\(speechUnavailable)"))
+                return
+            }
             var raw = await finishing.value
             guard self.keeps(id) else { return }
             let diedEarly = speech?.diedEarly == true
@@ -808,19 +816,28 @@ final class DictationController: ObservableObject {
         guard Permissions.speech == .authorized else {
             return captureFailed("需要语音识别权限：系统设置 › 隐私与安全性 › 语音识别")
         }
-        let speech: SpeechSession
+        // This Mac's recognizer: the live text, and the transcript when the Neo is out of reach. Without its
+        // on-device model the recording still starts when the Neo recognises: no live text, and only the Neo's.
+        let speech: SpeechSession?
         do {
-            speech = try await SpeechSession.prepare(localeID: settings.localeID, hints: vocabulary.recognizerHints)
+            // The model missing while the Neo recognises: no 3 s wait for it to turn up, the take starts at once.
+            let neoOnly = hub?.recognizesForThisMac == true && !SpeechSession.onDeviceAvailable(localeID: settings.localeID)
+            speech = try await SpeechSession.prepare(localeID: settings.localeID, hints: vocabulary.recognizerHints,
+                                                     timeout: neoOnly ? 0 : 3)
+            speechUnavailable = nil
         } catch {
             guard session == id else { return }
-            return captureFailed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            let why = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            guard hub?.recognizesForThisMac == true else { return captureFailed(why) }
+            speech = nil
+            speechUnavailable = why
         }
         guard session == id else { return }
-        speech.onPartial = { [weak self] text in
+        speech?.onPartial = { [weak self] text in
             guard let self, self.session == id else { return }
             self.liveText = text
         }
-        speech.start()
+        speech?.start()
 
         let recorder = AudioRecorder()
         recorder.onBuffer = { [weak speech] buffer in speech?.append(buffer) }
@@ -1091,11 +1108,37 @@ final class DictationController: ObservableObject {
                 self.hubPingFailures[id] = refused
             }
             if reached { self.hub?.noteReached(client) } else { self.hub?.note(refused ?? HubError.unreachable, from: client) }
+            if !reached, refused == nil { self.recheckHub(id, client) }
             return reached
         }
         warmHub(client)
         // 本机识别 sends this Mac's text, not the recording.
         if hub?.recognizesHere != true { startStream(client) }
+    }
+
+    /// How often the Neo is asked again while a take it did not answer at the start is still being spoken.
+    static let hubRecheckEvery: TimeInterval = 4
+
+    /// The ping at the start of take `id` did not come back. One lost ping must not decide a long take: a network
+    /// that had just changed, or a connection that had died while idle, is back a moment later (2026-12-02: a 93 s
+    /// take was typed from this Mac's own recognition because of the ping in its first three seconds). So while the
+    /// user is still speaking the Neo is asked again every `hubRecheckEvery`; once it answers, the take is the
+    /// Neo's after all: the pieces go out from then on (`startStream`'s ticker), or the recording whole at the end.
+    /// Not once the recording has stopped: what happens with the take is decided then.
+    private func recheckHub(_ id: UUID, _ client: HubClient) {
+        Task { [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: UInt64(Self.hubRecheckEvery * 1_000_000_000))
+                guard let self, self.session == id, self.recorder != nil, self.hubReachable[id] == false,
+                      self.hub?.dictationClient === client else { return }
+                guard (try? await client.ping()) != nil else { continue }
+                guard self.session == id, self.recorder != nil, self.hubReachable[id] == false else { return }
+                self.hubReachable[id] = true
+                self.hubPingFailures[id] = nil
+                self.hub?.noteReached(client)
+                return
+            }
+        }
     }
 
     /// The dictation as the Neo is asked for it: the mode and app from when recording started, 识别模型, 整理模型
@@ -1124,8 +1167,10 @@ final class DictationController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, self.session == id, let recorder = self.recorder else { return }
-                // The Neo did not answer the ping, or does not take pieces: the recording goes whole, if at all.
-                if self.hubReachable[id] == false { return }
+                // The Neo did not answer the ping: no pieces until it does (`recheckHub`); what was spoken until
+                // then is cut into pieces like the rest once it does. It does not take pieces: the recording goes
+                // whole.
+                if self.hubReachable[id] == false { continue }
                 if await sender.isUnsupported { return }
                 self.cutPiece(id, from: recorder)
             }

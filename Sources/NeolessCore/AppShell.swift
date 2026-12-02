@@ -32,9 +32,11 @@ public struct ServiceFacts: Equatable, Sendable {
     public var polishes: Bool
     public var chatGPT: ChatGPT
     public var hub: Hub
+    /// The Neo recognises the recordings: a missing on-device model then stops nothing (`SetupFacts.neoRecognizes`).
+    public var neoRecognizes: Bool
 
     public init(accessibility: Bool, microphone: Bool, speech: Bool, hotkeyEnabled: Bool, hotkeyRunning: Bool,
-                speechModel: Bool, polishes: Bool, chatGPT: ChatGPT, hub: Hub = .off) {
+                speechModel: Bool, polishes: Bool, chatGPT: ChatGPT, hub: Hub = .off, neoRecognizes: Bool = false) {
         self.accessibility = accessibility
         self.microphone = microphone
         self.speech = speech
@@ -44,6 +46,7 @@ public struct ServiceFacts: Equatable, Sendable {
         self.polishes = polishes
         self.chatGPT = chatGPT
         self.hub = hub
+        self.neoRecognizes = neoRecognizes
     }
 }
 
@@ -102,7 +105,7 @@ public enum ServiceHealth: Equatable, Sendable {
         if !f.microphone { out.append(.microphone) }
         if !f.speech { out.append(.speech) }
         // Without the speech permission the model state is not worth a second line.
-        if f.speech && !f.speechModel { out.append(.speechModel) }
+        if f.speech && !f.speechModel && !f.neoRecognizes { out.append(.speechModel) }
         switch f.hub {
         // The Neo's ChatGPT down is said only through this Mac's login below: with it, this Mac polishes.
         case .off, .connected, .cannotPolish: break

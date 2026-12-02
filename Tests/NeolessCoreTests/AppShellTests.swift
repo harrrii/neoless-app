@@ -83,6 +83,9 @@ import Testing
     @Test func missingModelBreaksOnlyWithSpeechPermission() {
         #expect(ServiceHealth.evaluate(facts(speechModel: false)) == .broken(.speechModel))
         #expect(ServiceHealth.problems(facts(speech: false, speechModel: false)) == [.speech])
+        var neo = facts(speechModel: false, hub: .connected)
+        neo.neoRecognizes = true
+        #expect(!ServiceHealth.problems(neo).contains(.speechModel))
     }
 
     @Test func loginIsSoftAndOnlyWhenPolishing() {

@@ -116,7 +116,8 @@ final class SystemStatus: ObservableObject {
                    hotkeyEnabled: settings.hotkeyEnabled, hotkeyRunning: hotkeyRunning, speechModel: speechModel,
                    chatGPTReady: account.isReady || neo,
                    triggerIsFn: settings.trigger == .fn, globeKey: globeKey, polishes: settings.mode.polishes,
-                   globeHintDismissed: settings.globeHintDismissed == globeKey.token)
+                   globeHintDismissed: settings.globeHintDismissed == globeKey.token,
+                   neoRecognizes: hub?.recognizesForThisMac == true)
     }
 
     /// Setup steps still missing (permissions, the speech model, ChatGPT, hotkey). The 🌐 key is advice, and
@@ -1555,7 +1556,7 @@ struct SetupCard: View {
             }
         case .speechModel:
             return Step(row: row, title: SpeechModelText.title, icon: "arrow.down.circle",
-                        detail: "\(SpeechModelText.language(settings.localeID))还没下载，现在没法识别。\(SpeechModelText.howTo())",
+                        detail: "\(SpeechModelText.language(settings.localeID))还没下载，\(SpeechModelText.consequence(neoRecognizes: !row.counts))\(SpeechModelText.howTo())",
                         button: "打开键盘设置") { Permissions.openKeyboardSettings() }
         case .accessibility:
             return Step(row: row, title: "辅助功能", icon: "accessibility",
@@ -1635,6 +1636,11 @@ enum PermissionText {
 @MainActor
 enum SpeechModelText {
     static let title = "离线识别模型"
+
+    /// What the missing model costs: everything, or only the dictations this Mac would do without the Neo.
+    static func consequence(neoRecognizes: Bool) -> String {
+        neoRecognizes ? "现在由 Neo 识别；连不上 Neo 时这台 Mac 没法识别。" : "现在没法识别。"
+    }
 
     /// "在键盘设置 › 听写里打开听写，再在“语言”里加上它。" Steps and names stay whole when it wraps.
     static func howTo(_ language: String = "它") -> String {
@@ -2872,7 +2878,7 @@ struct SettingsView: View {
                 RowDivider()
                 // The dot marks it; the explanation stays secondary, as Apple does it.
                 SettingRow(attention: true, title: SpeechModelText.title + "未下载",
-                           detail: "现在没法识别。\(SpeechModelText.howTo(SpeechModelText.language(settings.localeID)))") {
+                           detail: "\(SpeechModelText.consequence(neoRecognizes: hub.recognizesForThisMac))\(SpeechModelText.howTo(SpeechModelText.language(settings.localeID)))") {
                     Button("打开键盘设置") { Permissions.openKeyboardSettings() }
                 }
             }

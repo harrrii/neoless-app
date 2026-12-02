@@ -35,10 +35,13 @@ public struct SetupFacts: Equatable, Sendable {
     public var polishes: Bool
     /// The user said 不再提示 to the 🌐 advice for the value `globeKey` has now (`GlobeKeyUsage.token`).
     public var globeHintDismissed: Bool
+    /// The Neo recognises the recordings (用 Neo 处理 with one of its models, and it is doing the work). The
+    /// on-device model is then only this Mac's fallback: missing, it is still said, but nothing waits for it.
+    public var neoRecognizes: Bool
 
     public init(microphone: Bool, speech: Bool, accessibility: Bool, hotkeyEnabled: Bool, hotkeyRunning: Bool,
                 speechModel: Bool, chatGPTReady: Bool, triggerIsFn: Bool, globeKey: GlobeKeyUsage,
-                polishes: Bool = true, globeHintDismissed: Bool = false) {
+                polishes: Bool = true, globeHintDismissed: Bool = false, neoRecognizes: Bool = false) {
         self.microphone = microphone
         self.speech = speech
         self.accessibility = accessibility
@@ -50,6 +53,7 @@ public struct SetupFacts: Equatable, Sendable {
         self.globeKey = globeKey
         self.polishes = polishes
         self.globeHintDismissed = globeHintDismissed
+        self.neoRecognizes = neoRecognizes
     }
 }
 
@@ -74,7 +78,7 @@ public enum SetupChecklist {
     /// never counts: Fn still dictates, it just also does the system's thing.
     public static func rows(_ f: SetupFacts) -> [SetupRow] {
         var rows = [SetupRow(step: .microphone, done: f.microphone), SetupRow(step: .speech, done: f.speech)]
-        if f.speech { rows.append(SetupRow(step: .speechModel, done: f.speechModel)) }
+        if f.speech { rows.append(SetupRow(step: .speechModel, done: f.speechModel, counts: !f.neoRecognizes)) }
         rows.append(SetupRow(step: .accessibility, done: f.accessibility))
         if hotkeyPending(f) { rows.append(SetupRow(step: .hotkey, done: false)) }
         rows.append(SetupRow(step: .chatGPT, done: f.chatGPTReady, counts: f.polishes))
@@ -102,7 +106,7 @@ public enum SetupChecklist {
     /// Nothing can be recorded or recognized yet (a permission or the speech model is missing): the
     /// home page leads with the checklist instead of "按 fn 开始说话".
     public static func blocksDictation(_ f: SetupFacts) -> Bool {
-        !f.microphone || !f.speech || !f.accessibility || !f.speechModel
+        !f.microphone || !f.speech || !f.accessibility || (!f.speechModel && !f.neoRecognizes)
     }
 
     /// Accessibility is granted and the hotkey is on, but the tap is not up yet.
